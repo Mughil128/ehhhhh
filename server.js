@@ -315,7 +315,67 @@ app.put('/api/wishlist', auth, participant, async (req, res) => {
     const { error } = await supabase.from('participants').update({ wishlist }).eq('id', req.user.id); if (error) throw error; res.json({ ok: true }); }
   catch (e) { fail(res, e); }
 });
+app.get('/api/messages', auth, participant, async (req, res) => {
+  try {
+    const userId = req.user.id;
 
+    const [
+      { data: outgoing, error: outgoingError },
+      { data: incoming, error: incomingError }
+    ] = await Promise.all([
+      supabase.from('assignments')
+        .select('recipient_id')
+        .eq('giver_id', userId)
+        .maybeSingle(),
+
+      supabase.from('assignments')
+        .select('giver_id')
+        .eq('recipient_id', userId)
+        .maybeSingle()
+    ]);
+
+    if (outgoingError || incomingError) {
+      throw outgoingError || incomingError;
+    }
+
+    const partnerIds = [
+      outgoing?.recipient_id,
+      incoming?.giver_id
+    ].filter(Boolean);
+
+    if (!partnerIds.length) {
+      return res.json({ messages: [] });
+    }
+
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id, from_id, to_id, body, created_at')
+      .or(`from_id.eq.${userId},to_id.eq.${userId}`)
+      .order('created_at');
+
+    if (error) throw error;
+
+    const messages = (data || [])
+      .filter(m => {
+        const otherId = m.from_id === userId
+          ? m.to_id
+          : m.from_id;
+
+        return partnerIds.includes(otherId);
+      })
+      .map(m => ({
+        id: m.id,
+        text: m.body,
+        createdAt: m.created_at,
+        direction: m.from_id === userId ? 'sent' : 'received',
+        partnerId: m.from_id === userId ? m.to_id : m.from_id
+      }));
+
+    res.json({ messages });
+  } catch (e) {
+    fail(res, e);
+  }
+});
 app.post('/api/messages', auth, participant, async (req, res) => {
   try {
     const text = String(req.body.text || '').trim();
