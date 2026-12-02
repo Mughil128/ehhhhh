@@ -1,0 +1,516 @@
+Directory structure:
+└── santa-secret/
+    ├── README.md
+    ├── package.json
+    ├── server.js
+    ├── vercel.json
+    ├── api/
+    │   └── index.js
+    ├── public/
+    │   ├── app.js
+    │   ├── index.html
+    │   └── style.css
+    └── supabase/
+        └── schema.sql
+
+================================================
+FILE: README.md
+================================================
+# Secret Santa Club
+
+A private Secret Santa event website with five sections: Home, My Santa, Wishlist, Messages and The Group. The admin creates participant accounts and shares their temporary login credentials. Participants must choose a new password on first login.
+
+## Stack
+
+- Frontend: vanilla JavaScript, HTML and CSS
+- Backend: Express API, deployed as a Vercel serverless function
+- Database: Supabase PostgreSQL
+- Password hashing: bcrypt
+- Authentication: signed, HTTP-only, secure cookie (JWT)
+- Hosting/source: Vercel + GitHub
+
+## 1. Create the Supabase database
+
+1. Create a project at <https://supabase.com/>.
+2. Open **SQL Editor â†’ New query**.
+3. Copy the complete contents of `supabase/schema.sql` and run it.
+4. Open **Project Settings â†’ API** and copy the Project URL and `service_role` key. The service-role key is secret and must only be stored as a server environment variable. Never add it to frontend JavaScript or commit it to GitHub.
+
+The schema enables Row Level Security and removes direct table access from `anon` and `authenticated`. All data access is performed by the server API using the service-role key.
+
+## 2. Run locally
+
+Requires Node.js 20 or newer.
+
+```bash
+npm install
+cp .env.example .env
+```
+
+Edit `.env` and fill in:
+
+```env
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SUPABASE_SERVICE_ROLE_KEY
+JWT_SECRET=YOUR_LONG_RANDOM_SECRET
+NODE_ENV=development
+PORT=3000
+```
+
+Generate a strong JWT secret, for example with:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+```
+
+Then start the app:
+
+```bash
+npm start
+```
+
+Open <http://localhost:3000>. On first use, create the administrator account. Admin passwords must be at least 12 characters; participant temporary passwords must be at least 10 characters.
+
+## 3. Push to GitHub
+
+Create an empty GitHub repository. From the project root:
+
+```bash
+git init
+git add .
+git commit -m "Initial Secret Santa Club deployment"
+git branch -M main
+git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git
+git push -u origin main
+```
+
+`.gitignore` excludes `.env`, dependencies and Vercel build files. Check `git status` before pushing and never commit secrets.
+
+## 4. Deploy to Vercel
+
+1. Sign in to <https://vercel.com/> with GitHub.
+2. Select **Add New â†’ Project** and import the repository.
+3. Keep the project root at the repository root. Vercel detects the Node.js project; `vercel.json` routes `/api/*` to the Express function and serves the files in `public/`.
+4. In **Project â†’ Settings â†’ Environment Variables**, add:
+   - `SUPABASE_URL`
+   - `SUPABASE_SERVICE_ROLE_KEY`
+   - `JWT_SECRET` (a different, strong random value from local development)
+   - `NODE_ENV` = `production`
+5. Deploy. Visit the generated Vercel URL and create the admin account.
+
+Subsequent pushes to the connected GitHub branch trigger deployments automatically. Environment variables are not committed to the repository.
+
+## Admin workflow
+
+1. Complete one-time admin setup.
+2. Add each participant with a display name, unique username and temporary password.
+3. Share each participant's credentials privately. The app stores only a bcrypt hash; the admin cannot retrieve the original password later.
+4. Each participant logs in and must change their temporary password before accessing the site.
+5. Configure the event and run the draw after the participant list is final.
+6. If a participant is added or removed after a draw, the old assignments are cleared and the admin must run a new draw.
+
+## Security notes
+
+- Assignment rows are never returned to the admin or participant browser. The API returns only the signed-in participant's recipient.
+- The service-role key is used only on the server. RLS is enabled on all application tables and browser roles have no table privileges.
+- Passwords are hashed with bcrypt. Sessions use an HTTP-only cookie with `Secure` enabled in production and a seven-day expiry.
+- Anonymous message responses omit sender identity. The admin interface has no message-reading endpoint.
+- Admin setup is one-time, enforced by the unique singleton row in `app_admin`.
+- The Secret Santa draw is written using a PostgreSQL function so replacing assignments and setting the draw flag happen in one transaction.
+
+For a small private friend-group event, this is a suitable deployment baseline. Keep the Supabase service-role key private, use strong admin credentials, and do not share the admin login.
+
+
+
+================================================
+FILE: package.json
+================================================
+{
+  "name": "secret-santa-club",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Private Secret Santa web app with Supabase and Vercel deployment",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.57.4",
+    "bcryptjs": "^2.4.3",
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "helmet": "^8.0.0",
+    "dotenv": "^16.4.7"
+  }
+}
+
+
+
+================================================
+FILE: server.js
+================================================
+require('dotenv').config();
+const express = require('express');
+const helmet = require('helmet');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cookieParser = require('cookie-parser');
+const { createClient } = require('@supabase/supabase-js');
+const crypto = require('crypto');
+const path = require('path');
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: '1mb' }));
+app.use(cookieParser());
+app.use(express.static(path.join(__dirname, 'public')));
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const JWT_SECRET = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'local-development-secret-change-me');
+const isProduction = process.env.NODE_ENV === 'production';
+const COOKIE = 'santa_token';
+const supabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } })
+  : null;
+
+function configError(res) {
+  if (!supabase || !JWT_SECRET) return res.status(503).json({ error: 'Server is not configured. Add SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY and JWT_SECRET to the deployment environment.' });
+  return null;
+}
+function tokenFor(user) { return jwt.sign(user, JWT_SECRET, { expiresIn: '7d', issuer: 'secret-santa-club' }); }
+function setAuthCookie(res, user) {
+  res.cookie(COOKIE, tokenFor(user), { httpOnly: true, secure: isProduction, sameSite: 'lax', path: '/', maxAge: 7 * 24 * 60 * 60 * 1000 });
+}
+async function auth(req, res, next) {
+  const token = req.cookies[COOKIE];
+  if (!token) return res.status(401).json({ error: 'Please log in.' });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET, { issuer: 'secret-santa-club' });
+    if (req.user.role === 'participant' && req.path !== '/api/change-password') {
+      const { data, error } = await supabase.from('participants').select('must_change_password').eq('id', req.user.id).maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(401).json({ error: 'Participant account not found.' });
+      if (data.must_change_password) return res.status(403).json({ error: 'Please change your temporary password before continuing.', mustChangePassword: true });
+    }
+    next();
+  } catch (e) {
+    if (e.name === 'JsonWebTokenError' || e.name === 'TokenExpiredError') { res.clearCookie(COOKIE, { path: '/' }); return res.status(401).json({ error: 'Your session has expired. Please log in again.' }); }
+    return fail(res, e);
+  }
+}
+function admin(req, res, next) { if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Admin access required.' }); next(); }
+function participant(req, res, next) { if (req.user?.role !== 'participant') return res.status(403).json({ error: 'Participant account required.' }); next(); }
+function safeUser(p) { return { id: p.id, username: p.username, name: p.name, avatar: p.avatar || 'ðŸŽ„', bio: p.bio || '', favouriteThings: p.favourite_things || '', joinedAt: p.created_at }; }
+function fail(res, error, status = 500) { console.error(error); return res.status(status).json({ error: status === 500 ? 'The request could not be completed. Check the server configuration and database schema.' : error }); }
+async function getEvent() {
+  const { data, error } = await supabase.from('event_settings').select('*').eq('id', 1).maybeSingle();
+  if (error) throw error;
+  if (data) return data;
+  const initial = { id: 1, name: 'Secret Santa 2026', date: '2026-12-24', budget: 'â‚¹500â€“â‚¹1000', description: 'A little mystery, a lot of Christmas cheer.', draw_done: false };
+  const inserted = await supabase.from('event_settings').insert(initial).select().single();
+  if (inserted.error) throw inserted.error;
+  return inserted.data;
+}
+async function getParticipant(id) {
+  const { data, error } = await supabase.from('participants').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+app.get('/api/status', async (req, res) => {
+  if (configError(res)) return;
+  try {
+    const { data: adminRow, error } = await supabase.from('app_admin').select('id').eq('id', 1).maybeSingle();
+    if (error) throw error;
+    let user = null;
+    try { if (req.cookies[COOKIE]) user = jwt.verify(req.cookies[COOKIE], JWT_SECRET, { issuer: 'secret-santa-club' }); } catch {}
+    if (user?.role === 'participant') {
+      const p = await getParticipant(user.id);
+      if (!p) user = null;
+      else user = { id: p.id, username: p.username, name: p.name, role: 'participant', mustChangePassword: !!p.must_change_password };
+    }
+    res.json({ setupRequired: !adminRow, loggedIn: !!user, user, mustChangePassword: !!user?.mustChangePassword });
+  } catch (e) { fail(res, e); }
+});
+
+app.post('/api/setup', async (req, res) => {
+  if (configError(res)) return;
+  try {
+    const username = String(req.body.username || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    if (!/^[a-z0-9._-]{3,24}$/.test(username) || password.length < 12) return fail(res, 'Use a 3â€“24 character username and an admin password of at least 12 characters.', 400);
+    const password_hash = await bcrypt.hash(password, 12);
+    const { error } = await supabase.from('app_admin').insert({ id: 1, username, password_hash });
+    if (error) {
+      if (error.code === '23505') return fail(res, 'Administrator setup has already been completed.', 409);
+      throw error;
+    }
+    const eventName = String(req.body.eventName || 'Secret Santa 2026').trim().slice(0, 80);
+    const eventSetup = await supabase.from('event_settings').upsert({ id: 1, name: eventName, date: '2026-12-24', budget: 'â‚¹500â€“â‚¹1000', description: 'A little mystery, a lot of Christmas cheer.', draw_done: false });
+    if (eventSetup.error) throw eventSetup.error;
+    const user = { id: 'admin', username, name: 'Administrator', role: 'admin' };
+    setAuthCookie(res, user); res.json({ ok: true, user });
+  } catch (e) { fail(res, e); }
+});
+
+app.post('/api/login', async (req, res) => {
+  if (configError(res)) return;
+  try {
+    const username = String(req.body.username || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const { data: a, error: ae } = await supabase.from('app_admin').select('*').eq('username', username).maybeSingle();
+    if (ae) throw ae;
+    if (a && await bcrypt.compare(password, a.password_hash)) {
+      const user = { id: 'admin', username: a.username, name: 'Administrator', role: 'admin' };
+      setAuthCookie(res, user); return res.json({ ok: true, user });
+    }
+    const { data: p, error } = await supabase.from('participants').select('*').eq('username', username).maybeSingle();
+    if (error) throw error;
+    if (!p || !await bcrypt.compare(password, p.password_hash)) return fail(res, 'Incorrect username or password.', 401);
+    const user = { id: p.id, username: p.username, name: p.name, role: 'participant', mustChangePassword: !!p.must_change_password };
+    setAuthCookie(res, user); res.json({ ok: true, user });
+  } catch (e) { fail(res, e); }
+});
+app.post('/api/logout', (req, res) => { res.clearCookie(COOKIE, { httpOnly: true, secure: isProduction, sameSite: 'lax', path: '/' }); res.json({ ok: true }); });
+
+app.post('/api/change-password', auth, participant, async (req, res) => {
+  try {
+    const password = String(req.body.password || '');
+    if (password.length < 10) return fail(res, 'Choose a password with at least 10 characters.', 400);
+    const password_hash = await bcrypt.hash(password, 12);
+    const { error } = await supabase.from('participants').update({ password_hash, must_change_password: false }).eq('id', req.user.id);
+    if (error) throw error;
+    setAuthCookie(res, { id: req.user.id, username: req.user.username, name: req.user.name, role: 'participant', mustChangePassword: false });
+    res.json({ ok: true });
+  } catch (e) { fail(res, e); }
+});
+
+app.get('/api/app', auth, async (req, res) => {
+  try {
+    const [{ data: people, error: pe }, event, { data: polls, error: po }, { data: challenges, error: ce }] = await Promise.all([
+      supabase.from('participants').select('*').order('created_at'), getEvent(),
+      supabase.from('polls').select('*').order('created_at'), supabase.from('challenges').select('*').order('created_at')
+    ]);
+    if (pe || po || ce) throw pe || po || ce;
+    const drawDone = !!event.draw_done;
+    const me = req.user.role === 'participant' ? people.find(p => p.id === req.user.id) : null;
+    let recipient = null, messages = [];
+    if (me && drawDone) {
+      const { data: assignment, error: ae } = await supabase.from('assignments').select('recipient_id').eq('giver_id', me.id).maybeSingle();
+      if (ae) throw ae;
+      if (assignment) {
+        const rp = people.find(p => p.id === assignment.recipient_id);
+        if (rp) {
+          const { username: _recipientUsername, ...recipientProfile } = safeUser(rp);
+          recipient = { ...recipientProfile, wishlist: rp.wishlist || { ideas: [], likes: '', dislikes: '', notes: '' } };
+          const { data: msgs, error: meErr } = await supabase.from('messages').select('id,from_id,to_id,body,created_at').or(`from_id.eq.${me.id},to_id.eq.${me.id}`).order('created_at');
+          if (meErr) throw meErr;
+          messages = (msgs || []).map(m => ({ id: m.id, text: m.body, createdAt: m.created_at, direction: m.to_id === me.id ? 'received' : 'sent' }));
+        }
+      }
+    }
+    const pollIds = (polls || []).map(p => p.id);
+    let votes = [];
+    if (pollIds.length) { const v = await supabase.from('poll_votes').select('*').in('poll_id', pollIds); if (v.error) throw v.error; votes = v.data || []; }
+    const formattedPolls = (polls || []).map(p => {
+      const pv = votes.filter(v => v.poll_id === p.id); const voteMap = {};
+      pv.forEach(v => voteMap[v.participant_id] = v.option_id);
+      return { id: p.id, question: p.question, options: p.options, votes: voteMap, myVote: me ? voteMap[me.id] || null : null };
+    });
+    res.json({ user: req.user, event: { name: event.name, date: event.date, budget: event.budget, description: event.description }, drawDone,
+      me: me ? { ...safeUser(me), wishlist: me.wishlist || { ideas: [], likes: '', dislikes: '', notes: '' } } : null,
+      recipient, participants: (people || []).map(p => { const u = safeUser(p); if (req.user.role === 'admin') return u; const { username, ...publicProfile } = u; return publicProfile; }), messages, polls: formattedPolls,
+      challenges: (challenges || []).map(c => ({ id: c.id, title: c.title, description: c.description, active: c.active })),
+      adminData: req.user.role === 'admin' ? { participants: (people || []).map(safeUser) } : null
+    });
+  } catch (e) { fail(res, e); }
+});
+
+app.post('/api/admin/participants', auth, admin, async (req, res) => {
+  try {
+    const name = String(req.body.name || '').trim(), username = String(req.body.username || '').trim().toLowerCase(), password = String(req.body.password || '');
+    if (!name || !/^[a-z0-9._-]{3,24}$/.test(username) || password.length < 10) return fail(res, 'Enter a name, a username (3â€“24 letters/numbers/._-), and a temporary password of at least 10 characters.', 400);
+    const { data, error } = await supabase.from('participants').insert({ username, name: name.slice(0, 50), password_hash: await bcrypt.hash(password, 12), must_change_password: true, avatar: 'ðŸŽ„', bio: '', favourite_things: '', wishlist: { ideas: [], likes: '', dislikes: '', notes: '' } }).select('id,username,name,avatar,bio,favourite_things,created_at').single();
+    if (error) { if (error.code === '23505') return fail(res, 'That username is already taken.', 409); throw error; }
+    const reset = await supabase.from('assignments').delete().not('giver_id', 'is', null);
+    if (reset.error) throw reset.error;
+    const eventReset = await supabase.from('event_settings').upsert({ id: 1, draw_done: false });
+    if (eventReset.error) throw eventReset.error;
+    res.json({ ok: true, participant: safeUser(data) });
+  } catch (e) { fail(res, e); }
+});
+app.delete('/api/admin/participants/:id', auth, admin, async (req, res) => {
+  try {
+    const { error } = await supabase.from('participants').delete().eq('id', req.params.id); if (error) throw error;
+    const reset = await supabase.from('assignments').delete().not('giver_id', 'is', null); if (reset.error) throw reset.error;
+    const eventReset = await supabase.from('event_settings').upsert({ id: 1, draw_done: false }); if (eventReset.error) throw eventReset.error;
+    res.json({ ok: true });
+  } catch (e) { fail(res, e); }
+});
+app.post('/api/admin/reset-password/:id', auth, admin, async (req, res) => {
+  try { const password = String(req.body.password || ''); if (password.length < 8) return fail(res, 'Temporary password must be at least 10 characters.', 400);
+    const { data, error } = await supabase.from('participants').update({ password_hash: await bcrypt.hash(password, 12), must_change_password: true }).eq('id', req.params.id).select('id').maybeSingle();
+    if (error) throw error; if (!data) return fail(res, 'Participant not found.', 404); res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.put('/api/admin/event', auth, admin, async (req, res) => {
+  try { const { data, error } = await supabase.from('event_settings').upsert({ id: 1, name: String(req.body.name || 'Secret Santa').slice(0, 80), date: req.body.date || null, budget: String(req.body.budget || '').slice(0, 60), description: String(req.body.description || '').slice(0, 240) }).select().single(); if (error) throw error; res.json({ ok: true, event: data }); }
+  catch (e) { fail(res, e); }
+});
+app.post('/api/admin/draw', auth, admin, async (req, res) => {
+  try {
+    const { data: people, error } = await supabase.from('participants').select('id'); if (error) throw error;
+    if (!people || people.length < 2) return fail(res, 'Add at least two participants before drawing.', 400);
+    const shuffled = [...people];
+    for (let i = shuffled.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]; }
+    let finalOrder = shuffled;
+    if (shuffled.some((p, i) => p.id === people[i].id)) {
+      const offset = crypto.randomInt(1, people.length);
+      finalOrder = people.map((_, i) => people[(i + offset) % people.length]);
+    }
+    const rows = people.map((p, i) => ({ giver_id: p.id, recipient_id: finalOrder[i].id }));
+    const saved = await supabase.rpc('save_secret_santa_draw', { p_assignments: rows });
+    if (saved.error) throw saved.error;
+    res.json({ ok: true });
+  } catch (e) { fail(res, e); }
+});
+app.post('/api/profile', auth, participant, async (req, res) => {
+  try { const { name, avatar, bio, favouriteThings } = req.body;
+    const { error } = await supabase.from('participants').update({ name: String(name || '').trim().slice(0, 50), avatar: String(avatar || 'ðŸŽ„').slice(0, 8), bio: String(bio || '').slice(0, 240), favourite_things: String(favouriteThings || '').slice(0, 240) }).eq('id', req.user.id);
+    if (error) throw error; res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.put('/api/wishlist', auth, participant, async (req, res) => {
+  try { const w = req.body; const wishlist = { ideas: Array.isArray(w.ideas) ? w.ideas.map(x => String(x).slice(0, 120)).filter(Boolean).slice(0, 10) : [], likes: String(w.likes || '').slice(0, 500), dislikes: String(w.dislikes || '').slice(0, 500), notes: String(w.notes || '').slice(0, 500) };
+    const { error } = await supabase.from('participants').update({ wishlist }).eq('id', req.user.id); if (error) throw error; res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.post('/api/messages', auth, participant, async (req, res) => {
+  try { const text = String(req.body.text || '').trim(); if (!text || text.length > 500) return fail(res, 'Message must be between 1 and 500 characters.', 400);
+    const { data: assignment, error: ae } = await supabase.from('assignments').select('recipient_id').eq('giver_id', req.user.id).maybeSingle(); if (ae) throw ae;
+    if (!assignment) return fail(res, 'Messages unlock after the Secret Santa draw.', 400);
+    const { error } = await supabase.from('messages').insert({ from_id: req.user.id, to_id: assignment.recipient_id, body: text }); if (error) throw error; res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.post('/api/admin/polls', auth, admin, async (req, res) => {
+  try { const question = String(req.body.question || '').trim(); const options = Array.isArray(req.body.options) ? req.body.options.map((x, i) => ({ id: String(i), label: String(x).trim().slice(0, 80) })).filter(x => x.label).slice(0, 6) : [];
+    if (!question || options.length < 2) return fail(res, 'Add a question and at least two options.', 400);
+    const { error } = await supabase.from('polls').insert({ question: question.slice(0, 160), options }); if (error) throw error; res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.post('/api/polls/:id/vote', auth, participant, async (req, res) => {
+  try { const { data: poll, error: pe } = await supabase.from('polls').select('options').eq('id', req.params.id).maybeSingle(); if (pe) throw pe;
+    if (!poll || !poll.options.some(o => o.id === String(req.body.optionId))) return fail(res, 'Poll or option not found.', 404);
+    const { error } = await supabase.from('poll_votes').upsert({ poll_id: req.params.id, participant_id: req.user.id, option_id: String(req.body.optionId) }); if (error) throw error; res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.post('/api/admin/challenges', auth, admin, async (req, res) => {
+  try { const title = String(req.body.title || '').trim(), description = String(req.body.description || '').trim(); if (!title || !description) return fail(res, 'Enter a challenge title and description.', 400);
+    const { error } = await supabase.from('challenges').insert({ title: title.slice(0, 100), description: description.slice(0, 240), active: true }); if (error) throw error; res.json({ ok: true }); }
+  catch (e) { fail(res, e); }
+});
+app.use('/api', (req, res) => res.status(404).json({ error: 'API route not found.' }));
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`Secret Santa is running at http://localhost:${PORT}`));
+}
+module.exports = app;
+
+
+
+================================================
+FILE: vercel.json
+================================================
+{
+  "version": 2,
+  "functions": { "api/index.js": { "maxDuration": 10 } },
+  "routes": [
+    { "src": "/api/(.*)", "dest": "/api/index.js" },
+    { "src": "/", "dest": "/public/index.html" },
+    { "src": "/(.*)", "dest": "/public/$1" }
+  ]
+}
+
+
+
+================================================
+FILE: api/index.js
+================================================
+const app = require('../server');
+module.exports = app;
+
+
+
+================================================
+FILE: public/app.js
+================================================
+Error reading file with 'cp1252': 'charmap' codec can't decode byte 0x90 in position 3060: character maps to <undefined>
+
+
+================================================
+FILE: public/index.html
+================================================
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#173b31"><title>ehhhhh</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet"><link rel="stylesheet" href="/style.css"></head><body><div class="snow" aria-hidden="true"></div><main id="root"><div class="loading">Preparing the North Poleâ€¦</div></main><div id="toast" class="toast" role="status"></div><script src="/app.js"></script></body></html>
+
+
+
+================================================
+FILE: public/style.css
+================================================
+:root{--green:#173b31;--green2:#245345;--red:#a63c42;--gold:#c99b54;--cream:#f8f5ed;--paper:#fffdf8;--ink:#26352f;--muted:#78827a;--line:#e9e4d8;--shadow:0 16px 45px #20382b12}*{box-sizing:border-box}body{margin:0;background:var(--cream);color:var(--ink);font-family:'DM Sans',sans-serif;min-height:100vh}button,input,textarea,select{font:inherit}button{cursor:pointer}.snow{position:fixed;inset:0;pointer-events:none;opacity:.25;background-image:radial-gradient(#fff 1px,transparent 1px),radial-gradient(#fff 1px,transparent 1px);background-size:55px 55px,83px 83px;background-position:0 0,25px 30px;z-index:-1}.loading{padding:80px;text-align:center;color:var(--muted)}.auth-wrap{min-height:100vh;display:grid;place-items:center;padding:24px}.auth-card{width:min(460px,100%);background:var(--paper);padding:42px;border:1px solid var(--line);border-radius:24px;box-shadow:var(--shadow)}.brand-mark{font-size:34px}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:10px;font-weight:700;color:var(--red)}h1,h2,h3,.serif{font-family:'Playfair Display',serif}h1{font-size:38px;line-height:1.12;margin:12px 0}h2{font-size:27px;margin:0 0 8px}h3{font-size:19px;margin:0 0 8px}.muted{color:var(--muted)}.small{font-size:12px}.field{display:grid;gap:7px;margin:15px 0}.field label{font-size:12px;font-weight:700;color:#59675e}.field input,.field textarea,.field select,.inline-input{width:100%;border:1px solid var(--line);border-radius:11px;padding:12px 13px;background:#fffefa;color:var(--ink);outline:none}.field input:focus,.field textarea:focus{border-color:var(--green2);box-shadow:0 0 0 3px #24534512}.field textarea{min-height:90px;resize:vertical}.btn{border:0;border-radius:11px;padding:12px 17px;background:var(--green);color:white;font-weight:700;transition:.2s}.btn:hover{background:var(--green2);transform:translateY(-1px)}.btn.secondary{background:#eeeae0;color:var(--green)}.btn.red{background:var(--red)}.btn.ghost{background:transparent;color:var(--green);border:1px solid var(--line)}.btn.full{width:100%}.auth-foot{margin-top:18px;font-size:12px;color:var(--muted);line-height:1.6}.app-shell{max-width:1200px;margin:auto;padding:25px 30px 60px}.topbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px}.brand{display:flex;align-items:center;gap:12px}.brand-icon{width:42px;height:42px;border-radius:14px;background:var(--green);color:#fff;display:grid;place-items:center;font-size:21px}.brand-name{font-family:'Playfair Display',serif;font-size:20px;font-weight:700}.brand-sub{font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted)}.user-chip{display:flex;align-items:center;gap:10px;background:#fffefa;border:1px solid var(--line);padding:7px 12px 7px 7px;border-radius:30px}.avatar{width:34px;height:34px;border-radius:50%;background:#e9eee5;display:grid;place-items:center;font-size:19px;flex:none}.user-chip strong{font-size:12px}.nav{display:flex;gap:7px;padding:6px;background:#ebe8de;border-radius:14px;margin-bottom:25px;overflow:auto}.nav button{border:0;background:transparent;padding:11px 16px;border-radius:10px;color:#68746b;font-weight:700;font-size:13px;white-space:nowrap}.nav button.active{background:var(--paper);color:var(--green);box-shadow:0 3px 12px #243d2b0c}.page{display:none}.page.active{display:block}.hero{background:var(--green);color:#fff;border-radius:23px;padding:35px 38px;position:relative;overflow:hidden;min-height:220px;display:flex;align-items:center;justify-content:space-between}.hero:after{content:'âœ³';position:absolute;right:8%;top:-60px;font-size:270px;color:#ffffff0b}.hero h1{font-size:43px;max-width:570px;margin:10px 0}.hero p{color:#d8e2d9;max-width:500px;line-height:1.7}.hero-art{font-size:95px;margin-right:7%;z-index:1}.hero .eyebrow{color:#e1c18a}.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:17px;margin-top:18px}.card{background:var(--paper);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:0 4px 18px #20382b05}.span-8{grid-column:span 8}.span-4{grid-column:span 4}.span-6{grid-column:span 6}.span-12{grid-column:span 12}.stat{font-family:'Playfair Display',serif;font-size:28px;color:var(--green);margin-top:6px}.section-head{display:flex;justify-content:space-between;align-items:end;margin:25px 0 14px}.section-head p{margin:0}.countdown{display:flex;gap:10px;margin-top:16px}.timebox{background:#ffffff14;border:1px solid #ffffff22;border-radius:12px;padding:10px 13px;min-width:62px;text-align:center}.timebox strong{display:block;font-size:22px;font-family:'Playfair Display',serif}.timebox span{font-size:9px;text-transform:uppercase;letter-spacing:.1em;color:#d7e1d8}.list{display:grid;gap:10px}.person{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}.person:last-child{border:0}.person .meta{flex:1}.person strong{font-size:13px}.pill{font-size:10px;border-radius:30px;padding:5px 9px;background:#edf1e9;color:var(--green);font-weight:700}.empty{padding:28px;text-align:center;color:var(--muted);background:#faf8f1;border:1px dashed #ded8ca;border-radius:14px;line-height:1.7}.assignment{background:#f4eee0;border-radius:17px;padding:25px;text-align:center;margin-top:17px}.gift{font-size:65px;animation:bob 3s ease-in-out infinite}@keyframes bob{50%{transform:translateY(-7px)}}.recipient{font-family:'Playfair Display',serif;font-size:32px;color:var(--green);margin:7px}.profile-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:13px}.profile-card{background:#fffefa;border:1px solid var(--line);border-radius:15px;padding:17px}.profile-card .avatar{width:48px;height:48px;font-size:25px;margin-bottom:10px}.profile-card p{font-size:12px;line-height:1.6;color:var(--muted);margin:7px 0}.message-list{display:grid;gap:12px;margin:17px 0}.message{max-width:78%;padding:13px 15px;border-radius:15px;background:#f1eee5;font-size:13px;line-height:1.55}.message.sent{margin-left:auto;background:#e8efe6}.message small{display:block;color:var(--muted);font-size:10px;margin-top:6px}.poll-option{display:flex;align-items:center;gap:9px;border:1px solid var(--line);padding:10px 12px;border-radius:10px;margin-top:8px;cursor:pointer;font-size:13px}.poll-option input{accent-color:var(--green)}.bar{height:6px;background:#eeeae0;border-radius:8px;overflow:hidden;margin-top:7px}.bar span{display:block;height:100%;background:var(--green2)}.admin-panel{border:1px solid #e5d5b8;background:#fffaf0}.admin-panel h3{color:#805b25}.two-col{display:grid;grid-template-columns:1fr 1fr;gap:12px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.08em}.row-actions{display:flex;gap:7px;flex-wrap:wrap}.btn.tiny{font-size:10px;padding:7px 9px}.divider{height:1px;background:var(--line);margin:17px 0}.toast{position:fixed;bottom:22px;left:50%;transform:translate(-50%,20px);opacity:0;background:var(--green);color:white;padding:12px 18px;border-radius:12px;font-size:13px;z-index:10;transition:.25s;pointer-events:none}.toast.show{opacity:1;transform:translate(-50%,0)}.hidden{display:none!important}.inline-form{display:flex;gap:8px;align-items:center}.inline-form>*{flex:1}.profile-edit{display:grid;grid-template-columns:100px 1fr;gap:14px;align-items:start}.emoji-picker{display:flex;flex-wrap:wrap;gap:7px}.emoji-picker button{border:1px solid var(--line);background:white;border-radius:9px;padding:7px;font-size:20px}.emoji-picker button.selected{border-color:var(--green);background:#edf2e9}.footer{text-align:center;color:#9a9e95;font-size:11px;margin-top:35px}@media(max-width:760px){.app-shell{padding:17px 14px 45px}.hero{padding:27px 23px;min-height:200px}.hero h1{font-size:34px}.hero-art{font-size:60px;margin:0}.span-8,.span-4,.span-6{grid-column:span 12}.auth-card{padding:29px 23px}.topbar{align-items:flex-start}.user-chip .user-label{display:none}.two-col{grid-template-columns:1fr}.nav button{padding:10px 12px}.section-head{align-items:start;gap:10px;flex-direction:column}}
+
+
+
+================================================
+FILE: supabase/schema.sql
+================================================
+-- Secret Santa Club: run this entire script once in Supabase SQL Editor.
+-- The server uses the service-role key; never put that key in browser code.
+create extension if not exists pgcrypto;
+create table if not exists public.app_admin (id integer primary key check (id = 1), username text not null unique, password_hash text not null, created_at timestamptz not null default now());
+create table if not exists public.event_settings (id integer primary key default 1 check (id = 1), name text not null default 'Secret Santa 2026', date date default '2026-12-24', budget text not null default 'â‚¹500â€“â‚¹1000', description text not null default 'A little mystery, a lot of Christmas cheer.', draw_done boolean not null default false, updated_at timestamptz not null default now());
+insert into public.event_settings (id) values (1) on conflict (id) do nothing;
+create table if not exists public.participants (id uuid primary key default gen_random_uuid(), username text not null unique, name text not null, password_hash text not null, must_change_password boolean not null default true, avatar text not null default 'ðŸŽ„', bio text not null default '', favourite_things text not null default '', wishlist jsonb not null default '{"ideas":[],"likes":"","dislikes":"","notes":""}'::jsonb, created_at timestamptz not null default now());
+create table if not exists public.assignments (giver_id uuid primary key references public.participants(id) on delete cascade, recipient_id uuid not null unique references public.participants(id) on delete cascade, created_at timestamptz not null default now(), constraint assignments_no_self check (giver_id <> recipient_id));
+create table if not exists public.messages (id uuid primary key default gen_random_uuid(), from_id uuid not null references public.participants(id) on delete cascade, to_id uuid not null references public.participants(id) on delete cascade, body text not null check (char_length(body) between 1 and 500), created_at timestamptz not null default now());
+create index if not exists messages_from_idx on public.messages(from_id, created_at);
+create index if not exists messages_to_idx on public.messages(to_id, created_at);
+create table if not exists public.polls (id uuid primary key default gen_random_uuid(), question text not null check (char_length(question) between 1 and 160), options jsonb not null, created_at timestamptz not null default now());
+create table if not exists public.poll_votes (poll_id uuid not null references public.polls(id) on delete cascade, participant_id uuid not null references public.participants(id) on delete cascade, option_id text not null, created_at timestamptz not null default now(), primary key (poll_id, participant_id));
+create table if not exists public.challenges (id uuid primary key default gen_random_uuid(), title text not null check (char_length(title) between 1 and 100), description text not null check (char_length(description) between 1 and 240), active boolean not null default true, created_at timestamptz not null default now());
+-- All access is through the server API using the service-role key, never the browser.
+do $$ declare t text; begin foreach t in array array['app_admin','event_settings','participants','assignments','messages','polls','poll_votes','challenges'] loop execute format('alter table public.%I enable row level security', t); execute format('revoke all on table public.%I from anon, authenticated', t); end loop; end $$;
+insert into public.challenges (title, description, active) select 'Spread some Christmas cheer', 'Send someone a thoughtful message today.', true where not exists (select 1 from public.challenges);
+insert into public.challenges (title, description, active) select 'The festive fit', 'Wear something red, green or sparkly.', true where (select count(*) from public.challenges) = 1;
+insert into public.challenges (title, description, active) select 'Christmas soundtrack', 'Share one song that belongs on the group playlist.', true where (select count(*) from public.challenges) = 2;
+
+-- Atomic draw replacement: either all assignments and the draw flag update, or none do.
+create or replace function public.save_secret_santa_draw(p_assignments jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  delete from public.assignments;
+  insert into public.assignments (giver_id, recipient_id)
+  select (x->>'giver_id')::uuid, (x->>'recipient_id')::uuid
+  from jsonb_array_elements(p_assignments) as item(value);
+  update public.event_settings set draw_done = true, updated_at = now() where id = 1;
+end;
+$$;
+revoke all on function public.save_secret_santa_draw(jsonb) from public, anon, authenticated;
+grant execute on function public.save_secret_santa_draw(jsonb) to service_role;
+grant usage on schema public to service_role;
+grant all on table public.app_admin, public.event_settings, public.participants, public.assignments, public.messages, public.polls, public.poll_votes, public.challenges to service_role;
+
+

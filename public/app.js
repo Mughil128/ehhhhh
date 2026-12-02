@@ -13,7 +13,117 @@ async function resetPassword(id){const p=prompt('Enter a temporary password (at 
 function renderSanta(){const el=$('#santa');if(state.user.role==='admin'){el.innerHTML=`<div class="section-head"><div><div class="eyebrow">My Santa</div><h2>Administrator view</h2><p class="muted">You manage the draw but do not receive a participant assignment.</p></div></div><div class="empty">${state.drawDone?'The draw is complete. Each participant can sign in to see their own recipient.':'Run the draw from the Home page once everyone has been added.'}</div>`;return}el.innerHTML=`<div class="section-head"><div><div class="eyebrow">The big reveal</div><h2>The gift recipient 😈</h2><p class="muted">Your assignment is private. Keep it under wraps.</p></div></div>${!state.drawDone?`<div class="empty"><div class="gift">🎁</div><h3>The mystery is still being wrapped.</h3>Your Secret Santa assignment will appear here after the admin runs the draw.</div>`:!state.recipient?'<div class="empty">Your assignment is not available. Please contact the event admin.</div>':`<div class="assignment"><div class="gift">🎁</div><div class="eyebrow">You are gifting</div><div class="recipient">${esc(state.recipient.name)}</div><p class="muted small">${esc(state.recipient.bio||'A fellow member of the Secret Santa Club.')}</p><span class="pill">Your secret recipient</span></div><div class="grid"><div class="card span-6"><div class="eyebrow">A little about them</div><h3>${esc(state.recipient.avatar)} ${esc(state.recipient.name)}</h3><p class="muted">${esc(state.recipient.bio||'They have not added a bio yet.')}</p><p><strong>Favourite things:</strong><br>${esc(state.recipient.favouriteThings||'Not shared yet.')}</p></div><div class="card span-6"><div class="eyebrow">Their wishlist</div>${wishlistDisplay(state.recipient.wishlist)}<button class="btn secondary" onclick="switchTab('messages')">Send an anonymous message</button></div></div>`}`}
 function wishlistDisplay(w){if(!w)return '<p class="muted small">No wishlist yet.</p>';return `${w.ideas?.length?`<ul>${w.ideas.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:'<p class="muted small">No specific gift ideas added yet.</p>'}<p class="small"><strong>Likes:</strong> ${esc(w.likes||'Not specified')}</p><p class="small"><strong>Please avoid:</strong> ${esc(w.dislikes||'Not specified')}</p><p class="small"><strong>Other notes:</strong> ${esc(w.notes||'None')}</p>`}
 function renderWishlist(){const el=$('#wishlist');if(state.user.role==='admin'){el.innerHTML=`<div class="section-head"><div><div class="eyebrow">Wishlists</div><h2>Participant wishlists</h2><p class="muted">Participants manage their own wishlists from their accounts.</p></div></div><div class="empty">Sign in using a participant account to create and edit a wishlist.</div>`;return}const w=state.me.wishlist||{ideas:[],likes:'',dislikes:'',notes:''};el.innerHTML=`<div class="section-head"><div><div class="eyebrow">Your gift guide</div><h2>My wishlist</h2><p class="muted">Give your Secret Santa a few clues. You can update this anytime.</p></div></div><form id="wishlistForm" class="card"><div class="field"><label>Gift ideas (one per line, up to 10)</label><textarea name="ideas" placeholder="A book by my favourite author&#10;A desk accessory&#10;A board game">${esc((w.ideas||[]).join('\n'))}</textarea></div><div class="two-col"><div class="field"><label>Things I like</label><textarea name="likes" placeholder="Colours, hobbies, snacks, interests…">${esc(w.likes)}</textarea></div><div class="field"><label>Things to avoid</label><textarea name="dislikes" placeholder="Allergies, dislikes, things I already own…">${esc(w.dislikes)}</textarea></div></div><div class="field"><label>Other notes for my Santa</label><textarea name="notes" placeholder="Sizes, preferred styles, links or anything else…">${esc(w.notes)}</textarea></div><button class="btn">Save my wishlist</button></form>`;$('#wishlistForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{await api('/wishlist','PUT',{ideas:f.get('ideas').split('\n').map(x=>x.trim()).filter(Boolean),likes:f.get('likes'),dislikes:f.get('dislikes'),notes:f.get('notes')});toast('Wishlist saved.');await refresh()}catch(x){toast(x.message)}}}
-function renderMessages(){const el=$('#messages');if(state.user.role==='admin'){el.innerHTML=`<div class="section-head"><div><div class="eyebrow">Santa's post</div><h2>Messages</h2><p class="muted">Anonymous messages are exchanged between each Santa and their assigned recipient.</p></div></div><div class="empty">The admin cannot read participant messages. Sign in as a participant to send and receive messages.</div>`;return}const locked=!state.drawDone;el.innerHTML=`<div class="section-head"><div><div class="eyebrow">Santa's inbox</div><h2>Messages</h2><p class="muted">Send a little mystery to your recipient. Your identity stays hidden until the reveal.</p></div></div>${locked?'<div class="empty">Messages unlock after the Secret Santa draw.</div>':`<div class="card"><div class="message-list">${state.messages.length?state.messages.map(m=>`<div class="message ${m.direction==='sent'?'sent':''}">${esc(m.text)}<small>${m.direction==='sent'?'Sent anonymously':'From your Secret Santa'} · ${new Date(m.createdAt).toLocaleString()}</small></div>`).join(''):'<div class="empty">No messages yet. Your inbox is waiting for a little Christmas magic.</div>'}</div><form id="messageForm" class="inline-form"><input class="inline-input" name="text" maxlength="500" placeholder="Write an anonymous message…" required><button class="btn">Send</button></form><p class="small muted">Messages go only to the person you are assigned to gift. They will not see your username.</p></div>`}`;if(!locked)$('#messageForm').onsubmit=async e=>{e.preventDefault();const text=new FormData(e.target).get('text');try{await api('/messages','POST',{text});toast('Message sent anonymously.');await refresh();tab='messages';}catch(x){toast(x.message)}}}
+
+function renderMessages() {
+  const el = $('#messages');
+
+  if (state.user.role === 'admin') {
+    el.innerHTML = `
+      <div class="section-head">
+        <div>
+          <div class="eyebrow">Santa's post</div>
+          <h2>Messages</h2>
+          <p class="muted">Private conversations between Secret Santa participants.</p>
+        </div>
+      </div>
+      <div class="empty">
+        The admin cannot read participant messages.
+      </div>`;
+    return;
+  }
+
+  const locked = !state.drawDone;
+
+  el.innerHTML = `
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Santa's inbox</div>
+        <h2>Messages</h2>
+        <p class="muted">
+          Have a conversation with your gift recipient and your Secret Santa.
+          All messages are anonymous.
+        </p>
+      </div>
+    </div>
+
+    ${locked
+      ? `<div class="empty">Messages unlock after the Secret Santa draw.</div>`
+      : (state.messageContacts || []).length
+        ? `
+          <div class="grid">
+            ${state.messageContacts.map(contact => {
+              const conversation = state.messages.filter(
+                m => m.partnerId === contact.id
+              );
+
+              return `
+                <div class="card span-6">
+                  <div class="eyebrow">Private conversation</div>
+                  <h3>${esc(contact.label)}</h3>
+
+                  <div class="message-list">
+                    ${conversation.length
+                      ? conversation.map(m => `
+                        <div class="message ${m.direction === 'sent' ? 'sent' : ''}">
+                          ${esc(m.text)}
+                          <small>
+                            ${m.direction === 'sent' ? 'You' : 'Anonymous'}
+                            · ${new Date(m.createdAt).toLocaleString()}
+                          </small>
+                        </div>
+                      `).join('')
+                      : `<div class="empty">
+                          No messages yet. Start the conversation!
+                        </div>`
+                    }
+                  </div>
+
+                  <form class="inline-form"
+                        data-message-form
+                        data-to-id="${esc(contact.id)}">
+                    <input
+                      class="inline-input"
+                      name="text"
+                      maxlength="500"
+                      placeholder="Write a message..."
+                      required>
+                    <button class="btn">Send</button>
+                  </form>
+
+                  <p class="small muted">
+                    Your identity is hidden from this person.
+                  </p>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `
+        : `<div class="empty">
+            Your conversations will appear here after the draw.
+          </div>`
+    }
+  `;
+
+  if (!locked) {
+    el.querySelectorAll('[data-message-form]').forEach(form => {
+      form.onsubmit = async e => {
+        e.preventDefault();
+
+        const text = new FormData(form).get('text');
+        const toId = form.dataset.toId;
+
+        try {
+          await api('/messages', 'POST', { text, toId });
+          toast('Message sent anonymously.');
+          await refresh();
+          tab = 'messages';
+        } catch (x) {
+          toast(x.message);
+        }
+      };
+    });
+  }
+}
 function renderGroup(){const el=$('#group');const admin=state.user.role==='admin';el.innerHTML=`<div class="section-head"><div><div class="eyebrow"></div><h2>The Group</h2><p class="muted">the ehhhhh gang</p></div><span class="pill">${state.participants.length} members</span></div><div class="profile-grid">${[...state.participants]
     .sort((a, b) => a.name.localeCompare(b.name))
     .map(p=>`<article class="profile-card"><div class="avatar">${esc(p.avatar||'🎄')}</div><strong>${esc(p.name)}</strong><p>${esc(p.bio||'Still writing their Christmas story…')}</p><div class="small muted">${esc(p.favouriteThings||'No favourites shared yet')}</div>${!admin&&state.me.id===p.id?'<span class="pill">Your profile</span>':''}</article>`).join('')||'<div class="empty">No participants have joined yet.</div>'}</div>${!admin?profileEditor():''}<div class="section-head"><div><div class="eyebrow">A little friendly competition</div><h2>Christmas challenges</h2></div></div><div class="grid">${state.challenges.filter(c=>c.active).map(c=>`<div class="card span-4"><div style="font-size:27px">⭐</div><h3>${esc(c.title)}</h3><p class="muted small">${esc(c.description)}</p></div>`).join('')||'<div class="empty span-12">No challenges added yet.</div>'}</div><div class="section-head"><div><div class="eyebrow">Make a group decision</div><h2>Group polls</h2><p class="muted">Vote on the details of your Christmas get-together.</p></div></div><div class="grid">${state.polls.map(p=>pollCard(p,admin)).join('')||'<div class="empty span-12">No polls yet. The admin can create one from the Home page.</div>'}</div>`;if(!admin)bindProfile();if(!admin)document.querySelectorAll('[data-vote]').forEach(b=>b.onclick=async()=>{try{await api('/polls/'+b.dataset.poll+'/vote','POST',{optionId:b.dataset.vote});toast('Your vote has been counted.');await refresh();tab='group'}catch(e){toast(e.message)}})}
