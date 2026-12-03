@@ -311,9 +311,28 @@ app.post('/api/profile', auth, participant, async (req, res) => {
   catch (e) { fail(res, e); }
 });
 app.put('/api/wishlist', auth, participant, async (req, res) => {
-  try { const w = req.body; const wishlist = { ideas: Array.isArray(w.ideas) ? w.ideas.map(x => String(x).slice(0, 120)).filter(Boolean).slice(0, 10) : [], likes: String(w.likes || '').slice(0, 500), dislikes: String(w.dislikes || '').slice(0, 500), notes: String(w.notes || '').slice(0, 500) };
-    const { error } = await supabase.from('participants').update({ wishlist }).eq('id', req.user.id); if (error) throw error; res.json({ ok: true }); }
-  catch (e) { fail(res, e); }
+  try {
+    const w = req.body;
+
+    const wishlist = {
+      ideas: Array.isArray(w.ideas)
+        ? w.ideas.map(x => String(x)).filter(Boolean)
+        : [],
+      likes: String(w.likes || ''),
+      dislikes: String(w.dislikes || ''),
+      notes: String(w.notes || '')
+    };
+
+    const { error } = await supabase
+      .from('participants')
+      .update({ wishlist })
+      .eq('id', req.user.id);
+
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (e) {
+    fail(res, e);
+  }
 });
 app.get('/api/messages', auth, participant, async (req, res) => {
   try {

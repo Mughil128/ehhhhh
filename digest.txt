@@ -301,21 +301,101 @@ app.get('/api/app', auth, async (req, res) => {
     if (pe || po || ce) throw pe || po || ce;
     const drawDone = !!event.draw_done;
     const me = req.user.role === 'participant' ? people.find(p => p.id === req.user.id) : null;
-    let recipient = null, messages = [];
+
+    let recipient = null, messages = [], messageContacts = [];
+
     if (me && drawDone) {
-      const { data: assignment, error: ae } = await supabase.from('assignments').select('recipient_id').eq('giver_id', me.id).maybeSingle();
-      if (ae) throw ae;
-      if (assignment) {
-        const rp = people.find(p => p.id === assignment.recipient_id);
+      const [
+        { data: outgoing, error: outgoingError },
+        { data: incoming, error: incomingError }
+      ] = await Promise.all([
+        supabase.from('assignments')
+          .select('recipient_id')
+          .eq('giver_id', me.id)
+          .maybeSingle(),
+
+        supabase.from('assignments')
+          .select('giver_id')
+          .eq('recipient_id', me.id)
+          .maybeSingle()
+      ]);
+
+      if (outgoingError || incomingError) {
+        throw outgoingError || incomingError;
+      }
+
+      const recipientId = outgoing?.recipient_id || null;
+      const santaId = incoming?.giver_id || null;
+
+      // Retrieve the person you are gifting.
+      if (recipientId) {
+        const rp = people.find(p => p.id === recipientId);
+
         if (rp) {
           const { username: _recipientUsername, ...recipientProfile } = safeUser(rp);
-          recipient = { ...recipientProfile, wishlist: rp.wishlist || { ideas: [], likes: '', dislikes: '', notes: '' } };
-          const { data: msgs, error: meErr } = await supabase.from('messages').select('id,from_id,to_id,body,created_at').or(`from_id.eq.${me.id},to_id.eq.${me.id}`).order('created_at');
-          if (meErr) throw meErr;
-          messages = (msgs || []).map(m => ({ id: m.id, text: m.body, createdAt: m.created_at, direction: m.to_id === me.id ? 'received' : 'sent' }));
+
+          recipient = {
+            ...recipientProfile,
+            wishlist: rp.wishlist || {
+              ideas: [], likes: '', dislikes: '', notes: ''
+            }
+          };
         }
       }
+
+      // Build the two permitted conversations.
+      if (recipientId && santaId && recipientId === santaId) {
+        messageContacts.push({
+          id: recipientId,
+          label: 'Your gift recipient / Secret Santa'
+        });
+      } else {
+        if (recipientId) {
+          messageContacts.push({
+            id: recipientId,
+            label: 'Your gift recipient'
+          });
+        }
+
+        if (santaId) {
+          messageContacts.push({
+            id: santaId,
+            label: 'Your Secret Santa'
+          });
+        }
+      }
+
+      // Retrieve messages exchanged with these two people.
+      const partnerIds = [recipientId, santaId].filter(Boolean);
+
+      if (partnerIds.length) {
+        const { data: msgs, error: meErr } = await supabase
+          .from('messages')
+          .select('id,from_id,to_id,body,created_at')
+          .or(`from_id.eq.${me.id},to_id.eq.${me.id}`)
+          .order('created_at');
+
+        if (meErr) throw meErr;
+
+        messages = (msgs || [])
+          .filter(m => {
+            const otherId = m.from_id === me.id ? m.to_id : m.from_id;
+            return partnerIds.includes(otherId);
+          })
+          .map(m => {
+            const partnerId = m.from_id === me.id ? m.to_id : m.from_id;
+
+            return {
+              id: m.id,
+              text: m.body,
+              createdAt: m.created_at,
+              direction: m.from_id === me.id ? 'sent' : 'received',
+              partnerId
+            };
+          });
+      }
     }
+
     const pollIds = (polls || []).map(p => p.id);
     let votes = [];
     if (pollIds.length) { const v = await supabase.from('poll_votes').select('*').in('poll_id', pollIds); if (v.error) throw v.error; votes = v.data || []; }
@@ -326,8 +406,7 @@ app.get('/api/app', auth, async (req, res) => {
     });
     res.json({ user: req.user, event: { name: event.name, date: event.date, budget: event.budget, description: event.description }, drawDone,
       me: me ? { ...safeUser(me), wishlist: me.wishlist || { ideas: [], likes: '', dislikes: '', notes: '' } } : null,
-      recipient, participants: (people || []).map(p => { const u = safeUser(p); if (req.user.role === 'admin') return u; const { username, ...publicProfile } = u; return publicProfile; }), messages, polls: formattedPolls,
-      challenges: (challenges || []).map(c => ({ id: c.id, title: c.title, description: c.description, active: c.active })),
+      recipient, messageContacts, participants: (people || []).map(p => { const u = safeUser(p); if (req.user.role === 'admin') return u; const { username, ...publicProfile } = u; return publicProfile; }), messages, polls: formattedPolls,      challenges: (challenges || []).map(c => ({ id: c.id, title: c.title, description: c.description, active: c.active })),
       adminData: req.user.role === 'admin' ? { participants: (people || []).map(safeUser) } : null
     });
   } catch (e) { fail(res, e); }
@@ -392,12 +471,120 @@ app.put('/api/wishlist', auth, participant, async (req, res) => {
     const { error } = await supabase.from('participants').update({ wishlist }).eq('id', req.user.id); if (error) throw error; res.json({ ok: true }); }
   catch (e) { fail(res, e); }
 });
+app.get('/api/messages', auth, participant, async (req, res) => {
+  try {
+    const userId = req.user.id;
+
+    const [
+      { data: outgoing, error: outgoingError },
+      { data: incoming, error: incomingError }
+    ] = await Promise.all([
+      supabase.from('assignments')
+        .select('recipient_id')
+        .eq('giver_id', userId)
+        .maybeSingle(),
+
+      supabase.from('assignments')
+        .select('giver_id')
+        .eq('recipient_id', userId)
+        .maybeSingle()
+    ]);
+
+    if (outgoingError || incomingError) {
+      throw outgoingError || incomingError;
+    }
+
+    const partnerIds = [
+      outgoing?.recipient_id,
+      incoming?.giver_id
+    ].filter(Boolean);
+
+    if (!partnerIds.length) {
+      return res.json({ messages: [] });
+    }
+
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id, from_id, to_id, body, created_at')
+      .or(`from_id.eq.${userId},to_id.eq.${userId}`)
+      .order('created_at');
+
+    if (error) throw error;
+
+    const messages = (data || [])
+      .filter(m => {
+        const otherId = m.from_id === userId
+          ? m.to_id
+          : m.from_id;
+
+        return partnerIds.includes(otherId);
+      })
+      .map(m => ({
+        id: m.id,
+        text: m.body,
+        createdAt: m.created_at,
+        direction: m.from_id === userId ? 'sent' : 'received',
+        partnerId: m.from_id === userId ? m.to_id : m.from_id
+      }));
+
+    res.json({ messages });
+  } catch (e) {
+    fail(res, e);
+  }
+});
 app.post('/api/messages', auth, participant, async (req, res) => {
-  try { const text = String(req.body.text || '').trim(); if (!text || text.length > 500) return fail(res, 'Message must be between 1 and 500 characters.', 400);
-    const { data: assignment, error: ae } = await supabase.from('assignments').select('recipient_id').eq('giver_id', req.user.id).maybeSingle(); if (ae) throw ae;
-    if (!assignment) return fail(res, 'Messages unlock after the Secret Santa draw.', 400);
-    const { error } = await supabase.from('messages').insert({ from_id: req.user.id, to_id: assignment.recipient_id, body: text }); if (error) throw error; res.json({ ok: true }); }
-  catch (e) { fail(res, e); }
+  try {
+    const text = String(req.body.text || '').trim();
+    const targetId = String(req.body.toId || '');
+
+    if (!text || text.length > 500) {
+      return fail(res, 'Message must be between 1 and 500 characters.', 400);
+    }
+
+    if (!targetId) {
+      return fail(res, 'Choose a conversation first.', 400);
+    }
+
+    const [
+      { data: outgoing, error: outgoingError },
+      { data: incoming, error: incomingError }
+    ] = await Promise.all([
+      supabase.from('assignments')
+        .select('recipient_id')
+        .eq('giver_id', req.user.id)
+        .maybeSingle(),
+
+      supabase.from('assignments')
+        .select('giver_id')
+        .eq('recipient_id', req.user.id)
+        .maybeSingle()
+    ]);
+
+    if (outgoingError || incomingError) {
+      throw outgoingError || incomingError;
+    }
+
+    const allowedRecipients = new Set([
+      outgoing?.recipient_id,
+      incoming?.giver_id
+    ].filter(Boolean));
+
+    if (!allowedRecipients.has(targetId)) {
+      return fail(res, 'You cannot message this participant.', 403);
+    }
+
+    const { error } = await supabase.from('messages').insert({
+      from_id: req.user.id,
+      to_id: targetId,
+      body: text
+    });
+
+    if (error) throw error;
+
+    res.json({ ok: true });
+  } catch (e) {
+    fail(res, e);
+  }
 });
 app.post('/api/admin/polls', auth, admin, async (req, res) => {
   try { const question = String(req.body.question || '').trim(); const options = Array.isArray(req.body.options) ? req.body.options.map((x, i) => ({ id: String(i), label: String(x).trim().slice(0, 80) })).filter(x => x.label).slice(0, 6) : [];
@@ -452,7 +639,7 @@ module.exports = app;
 ================================================
 FILE: public/app.js
 ================================================
-Error reading file with 'cp1252': 'charmap' codec can't decode byte 0x90 in position 3060: character maps to <undefined>
+Error reading file with 'cp1252': 'charmap' codec can't decode byte 0x90 in position 3088: character maps to <undefined>
 
 
 ================================================
